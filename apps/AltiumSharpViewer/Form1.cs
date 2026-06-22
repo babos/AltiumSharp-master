@@ -1,18 +1,38 @@
 using OriginalCircuit.Altium;
 using OriginalCircuit.Altium.Serialization.Readers;
+using OriginalCircuit.Altium.Rendering.Raster;
+using OriginalCircuit.Eda.Rendering;
+using OriginalCircuit.Eda.Primitives;
 
 namespace AltiumSharpViewer;
 
 public partial class Form1 : Form
 {
-    private MenuStrip menuStrip;
-    private TreeView treeView;
-    private TextBox detailsTextBox;
-    private SplitContainer splitContainer;
+    private MenuStrip menuStrip = null!;
+    private TreeView treeView = null!;
+    private TextBox detailsTextBox = null!;
+    private PictureBox pictureBox = null!;
+    private Panel imagePanel = null!;
+    private SplitContainer mainSplitContainer = null!;
+    private SplitContainer rightSplitContainer = null!;
+    private ToolStrip imageToolStrip = null!;
+    private ToolStripButton zoomInButton = null!;
+    private ToolStripButton zoomOutButton = null!;
+    private ToolStripButton zoomFitButton = null!;
+    private ToolStripButton zoom100Button = null!;
+    private ToolStripLabel zoomLabel = null!;
+    private RasterRenderer renderer = null!;
+    
+    private float zoomFactor = 1.0f;
+    private Point panOffset = Point.Empty;
+    private Point lastMousePos = Point.Empty;
+    private bool isPanning = false;
+    private Image? currentImage = null;
 
     public Form1()
     {
         InitializeComponent();
+        renderer = new RasterRenderer();
         InitializeCustomComponents();
     }
 
@@ -37,23 +57,84 @@ public partial class Form1 : Form
         this.MainMenuStrip = menuStrip;
         this.Controls.Add(menuStrip);
 
-        // Create split container
-        splitContainer = new SplitContainer
+        // Create main split container (Left: Tree | Right: Image+Details)
+        mainSplitContainer = new SplitContainer
         {
             Dock = DockStyle.Fill,
-            Orientation = Orientation.Horizontal,
-            SplitterDistance = 400
+            Orientation = Orientation.Vertical,
+            SplitterDistance = 300
         };
 
-        // Create tree view for file structure
+        // Create tree view for file structure (left panel)
         treeView = new TreeView
         {
             Dock = DockStyle.Fill,
             Font = new Font("Consolas", 9F)
         };
         treeView.AfterSelect += TreeView_AfterSelect;
+        mainSplitContainer.Panel1.Controls.Add(treeView);
 
-        // Create text box for details
+        // Create right split container (Top: Image | Bottom: Details)
+        rightSplitContainer = new SplitContainer
+        {
+            Dock = DockStyle.Fill,
+            Orientation = Orientation.Vertical,
+            SplitterDistance = 500
+        };
+
+        // Create image toolbar
+        imageToolStrip = new ToolStrip
+        {
+            Dock = DockStyle.Top,
+            GripStyle = ToolStripGripStyle.Hidden
+        };
+
+        zoomInButton = new ToolStripButton("Zoom In (+)");
+        zoomInButton.Click += (s, e) => ZoomIn();
+        imageToolStrip.Items.Add(zoomInButton);
+
+        zoomOutButton = new ToolStripButton("Zoom Out (-)");
+        zoomOutButton.Click += (s, e) => ZoomOut();
+        imageToolStrip.Items.Add(zoomOutButton);
+
+        zoom100Button = new ToolStripButton("100%");
+        zoom100Button.Click += (s, e) => ZoomActual();
+        imageToolStrip.Items.Add(zoom100Button);
+
+        zoomFitButton = new ToolStripButton("Fit");
+        zoomFitButton.Click += (s, e) => ZoomToFit();
+        imageToolStrip.Items.Add(zoomFitButton);
+
+        imageToolStrip.Items.Add(new ToolStripSeparator());
+
+        zoomLabel = new ToolStripLabel("100%");
+        imageToolStrip.Items.Add(zoomLabel);
+
+        // Create image panel with scrolling
+        imagePanel = new Panel
+        {
+            Dock = DockStyle.Fill,
+            AutoScroll = true,
+            BackColor = Color.DarkGray
+        };
+
+        // Create picture box for rendering
+        pictureBox = new PictureBox
+        {
+            SizeMode = PictureBoxSizeMode.Zoom,
+            BackColor = Color.White,
+            BorderStyle = BorderStyle.FixedSingle
+        };
+        pictureBox.MouseDown += PictureBox_MouseDown;
+        pictureBox.MouseMove += PictureBox_MouseMove;
+        pictureBox.MouseUp += PictureBox_MouseUp;
+        pictureBox.MouseWheel += PictureBox_MouseWheel;
+        imagePanel.Controls.Add(pictureBox);
+
+        rightSplitContainer.Panel1.Controls.Add(imagePanel);
+        rightSplitContainer.Panel1.Controls.Add(imageToolStrip);
+
+        // Create text box for details (bottom right panel)
         detailsTextBox = new TextBox
         {
             Dock = DockStyle.Fill,
@@ -62,11 +143,10 @@ public partial class Form1 : Form
             Font = new Font("Consolas", 9F),
             ReadOnly = true
         };
+        rightSplitContainer.Panel2.Controls.Add(detailsTextBox);
 
-        splitContainer.Panel1.Controls.Add(treeView);
-        splitContainer.Panel2.Controls.Add(detailsTextBox);
-        
-        this.Controls.Add(splitContainer);
+        mainSplitContainer.Panel2.Controls.Add(rightSplitContainer);
+        this.Controls.Add(mainSplitContainer);
     }
 
     private void OpenFile_Click(object? sender, EventArgs e)
@@ -233,6 +313,154 @@ public partial class Form1 : Form
             }
 
             detailsTextBox.Text = details.ToString();
+
+            // Auto-render component if it's a renderable type
+            RenderComponent(tag);
+        }
+    }
+
+    private async void RenderComponent(object component)
+    {
+        try
+        {
+            // Clear previous image
+            if (currentImage != null)
+            {
+                var oldImage = currentImage;
+                currentImage = null;
+                pictureBox.Image = null;
+                oldImage.Dispose();
+            }
+
+            using var memoryStream = new MemoryStream();
+            var options = new RenderOptions
+            {
+                Width = 800,
+                Height = 600,
+                BackgroundColor = new EdaColor(255, 255, 255, 255) // White background
+            };
+
+            bool rendered = false;
+
+            // Render based on component type
+            if (component is OriginalCircuit.Altium.Models.Pcb.PcbComponent pcbComponent)
+            {
+                await renderer.RenderAsync(pcbComponent, memoryStream, options, CancellationToken.None);
+                rendered = true;
+            }
+            else if (component is OriginalCircuit.Altium.Models.Sch.SchComponent schComponent)
+            {
+                await renderer.RenderAsync(schComponent, memoryStream, options, CancellationToken.None);
+                rendered = true;
+            }
+            else if (component is OriginalCircuit.Altium.Models.Pcb.PcbDocument pcbDoc)
+            {
+                await renderer.RenderAsync(pcbDoc, memoryStream, options, null, CancellationToken.None);
+                rendered = true;
+            }
+            else if (component is OriginalCircuit.Altium.Models.Sch.SchDocument schDoc)
+            {
+                await renderer.RenderAsync(schDoc, memoryStream, options, CancellationToken.None);
+                rendered = true;
+            }
+
+            if (rendered && memoryStream.Length > 0)
+            {
+                memoryStream.Position = 0;
+                currentImage = Image.FromStream(memoryStream);
+                pictureBox.Image = currentImage;
+                pictureBox.Size = currentImage.Size;
+                ZoomToFit();
+            }
+        }
+        catch (Exception ex)
+        {
+            detailsTextBox.AppendText($"\r\n\r\nRendering error: {ex.Message}");
+        }
+    }
+
+    private void ZoomIn()
+    {
+        zoomFactor *= 1.2f;
+        ApplyZoom();
+    }
+
+    private void ZoomOut()
+    {
+        zoomFactor /= 1.2f;
+        ApplyZoom();
+    }
+
+    private void ZoomActual()
+    {
+        zoomFactor = 1.0f;
+        ApplyZoom();
+    }
+
+    private void ZoomToFit()
+    {
+        if (currentImage == null) return;
+
+        float scaleX = (float)imagePanel.ClientSize.Width / currentImage.Width;
+        float scaleY = (float)imagePanel.ClientSize.Height / currentImage.Height;
+        zoomFactor = Math.Min(scaleX, scaleY) * 0.95f;
+        ApplyZoom();
+    }
+
+    private void ApplyZoom()
+    {
+        if (currentImage == null) return;
+
+        int newWidth = (int)(currentImage.Width * zoomFactor);
+        int newHeight = (int)(currentImage.Height * zoomFactor);
+        pictureBox.Size = new Size(newWidth, newHeight);
+        zoomLabel.Text = $"{(int)(zoomFactor * 100)}%";
+    }
+
+    private void PictureBox_MouseDown(object? sender, MouseEventArgs e)
+    {
+        if (e.Button == MouseButtons.Middle || e.Button == MouseButtons.Right)
+        {
+            isPanning = true;
+            lastMousePos = e.Location;
+            pictureBox.Cursor = Cursors.Hand;
+        }
+    }
+
+    private void PictureBox_MouseMove(object? sender, MouseEventArgs e)
+    {
+        if (isPanning)
+        {
+            int dx = e.X - lastMousePos.X;
+            int dy = e.Y - lastMousePos.Y;
+            
+            imagePanel.AutoScrollPosition = new Point(
+                -imagePanel.AutoScrollPosition.X - dx,
+                -imagePanel.AutoScrollPosition.Y - dy
+            );
+            
+            lastMousePos = e.Location;
+        }
+    }
+
+    private void PictureBox_MouseUp(object? sender, MouseEventArgs e)
+    {
+        if (e.Button == MouseButtons.Middle || e.Button == MouseButtons.Right)
+        {
+            isPanning = false;
+            pictureBox.Cursor = Cursors.Default;
+        }
+    }
+
+    private void PictureBox_MouseWheel(object? sender, MouseEventArgs e)
+    {
+        if (e.Delta > 0)
+        {
+            ZoomIn();
+        }
+        else if (e.Delta < 0)
+        {
+            ZoomOut();
         }
     }
 }
